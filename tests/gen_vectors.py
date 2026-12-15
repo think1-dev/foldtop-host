@@ -203,6 +203,7 @@ def frames_section(sections: dict) -> list[dict]:
         ("audio-config", Msg.AUDIO_CONFIG, {"sound": P.audio_format(48000, 2),
                                             "microphone": P.audio_format(48000, 1)}),
         ("clipboard-control", Msg.CLIPBOARD_CONTROL, {"receive": True}),
+        ("set-display-server", Msg.SET_DISPLAY_SERVER, {"mode": "wayland"}),
         ("bye", Msg.BYE, {"reason": "replaced"}),
     ]
     binary_frames: list[tuple[str, int, bytes]] = [

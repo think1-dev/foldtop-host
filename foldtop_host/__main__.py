@@ -16,6 +16,14 @@ from typing import Any, Optional
 
 from . import DEFAULT_PORT, SERVICE_TYPE, __version__, auth
 from .config import Config
+from .display_server import (
+    DISPLAY_SERVER_AUTO,
+    DISPLAY_SERVER_WAYLAND,
+    DISPLAY_SERVER_X11,
+    VALID_DISPLAY_SERVERS,
+    display_server_label,
+    normalize_display_server,
+)
 
 
 # --------------------------------------------------------------------------- control client
@@ -67,7 +75,8 @@ def _print_pairing(info: dict[str, Any]) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     from .server import FoldtopServer
 
-    cfg = _config(args, port=args.port, bind=args.bind, display=args.display, name=args.name,
+    cfg = _config(args, port=args.port, bind=args.bind, display=args.display,
+                  display_server=args.display_server, name=args.name,
                   encoder=args.encoder, virtual_output=args.virtual_output,
                   advertise=False if args.no_advertise else None,
                   audio=False if args.no_audio else None, sound_source=args.sound_source,
@@ -80,9 +89,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         sys.stdout.reconfigure(line_buffering=True)  # pairing code must reach the journal promptly
     except (AttributeError, ValueError):
         pass
-    if not cfg.effective_display:
+    resolved = cfg.resolve_display_server()
+    if resolved.mismatch:
+        print(f"Warning: {resolved.mismatch_message} "
+              f"Starting anyway so the Foldtop app can show the mismatch and offer to switch.",
+              file=sys.stderr)
+    elif resolved.effective == DISPLAY_SERVER_X11 and not cfg.effective_display:
         print("No X display: set DISPLAY (or pass --display :0). On a systemd user service, "
               "start it from graphical-session.target.", file=sys.stderr)
+        return 2
+    elif resolved.effective is None and not cfg.effective_display:
+        print("No graphical session detected (neither Wayland nor X11). "
+              "Start foldtop-host from a graphical session or pass --display-server.", file=sys.stderr)
         return 2
     if control_request(cfg, {"cmd": "status"}) is not None:
         print("foldtop-host is already running for this state directory.", file=sys.stderr)
@@ -134,6 +152,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(info, indent=2))
         return 0
     print(f"foldtop-host {info['version']} — {info['hostName']}, port {info['port']}, encoder {info['encoder']}")
+    ds = info.get("displayServer")
+    if isinstance(ds, dict):
+        ds_text = f"{display_server_label(ds.get('configured'))} (live: {display_server_label(ds.get('live'))})"
+        if ds.get("mismatch"):
+            ds_text += " — MISMATCH"
+        print(f"  display       {ds_text}")
     print(f"  fingerprint   {info['fingerprint']}")
     print(f"  discovery     {'advertising ' + repr(info['serviceName']) if info.get('advertised') else 'off'}")
     print(f"  paired        {info['devices']} device(s); pairing window {'OPEN' if info['pairingOpen'] else 'closed'}")
@@ -193,8 +217,28 @@ def cmd_unpair(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def cmd_display_server(args: argparse.Namespace) -> int:
     cfg = _config(args)
+    if args.mode is None:
+        resolved = cfg.resolve_display_server()
+        print(f"Configured: {display_server_label(resolved.configured)} ({resolved.configured})")
+        print(f"Live session: {display_server_label(resolved.live)}")
+        if resolved.mismatch:
+            print(f"Status: MISMATCH — {resolved.mismatch_message}")
+        else:
+            print(f"Active backend: {display_server_label(resolved.effective)}")
+        return 0
+    mode = normalize_display_server(args.mode)
+    Config.save_setting(cfg.state_dir, "displayServer", mode)
+    reply = control_request(cfg, {"cmd": "set-display-server", "mode": mode})
+    print(f"Saved display server: {display_server_label(mode)} ({mode})")
+    if reply is not None and reply.get("ok"):
+        print("Running foldtop-host daemon updated (no re-pairing needed).")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = _config(args, display_server=getattr(args, "display_server", None))
     problems = 0
 
     def check(ok: Optional[bool], label: str, detail: str = "") -> None:
@@ -206,32 +250,47 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     print(f"foldtop-host {__version__} — state directory {cfg.state_dir}")
 
-    display = cfg.effective_display
-    check(bool(display), "X display", display or "DISPLAY is not set")
-    session = os.environ.get("XDG_SESSION_TYPE", "")
-    if session and session != "x11":
-        check(None, "session type", f"{session} — capture/injection need an X11 session (Xwayland apps only otherwise)")
-    if display:
-        try:
-            from . import x11
+    resolved = cfg.resolve_display_server()
+    check(not resolved.mismatch, "display server",
+          f"{display_server_label(resolved.configured)} "
+          f"(live session: {display_server_label(resolved.live)})"
+          + (f" — {resolved.mismatch_message}" if resolved.mismatch else ""))
 
-            with x11.Display(display) as d:
-                check(d.has_xtest(), "XTEST (input injection)")
-                check(d.has_xfixes() or None, "XFIXES (cursor images)")
-                mons = d.monitors()
-                check(bool(mons), "monitors", ", ".join(
-                    f"{m.name} {m.width}x{m.height}+{m.x}+{m.y}{' primary' if m.primary else ''}" for m in mons))
-                if cfg.virtual_output:
-                    check(any(m.name == cfg.virtual_output for m in mons) or None,
-                          "virtual output", f"{cfg.virtual_output} "
-                          f"{'is active' if any(m.name == cfg.virtual_output for m in mons) else 'is not connected'}")
+    if resolved.effective == DISPLAY_SERVER_WAYLAND:
+        wl_display = os.environ.get("WAYLAND_DISPLAY", "")
+        check(bool(wl_display) or resolved.live == DISPLAY_SERVER_WAYLAND, "Wayland session",
+              wl_display or "detected via session type")
+        try:
+            from . import wayland
+            ok_portal, portal_detail = wayland.portal_available()
+            check(ok_portal, "xdg-desktop-portal (ScreenCast + RemoteDesktop)", portal_detail)
         except Exception as exc:
-            check(False, "X connection", str(exc))
+            check(False, "Wayland portal check", str(exc))
+    else:
+        display = cfg.effective_display
+        check(bool(display), "X display", display or "DISPLAY is not set")
+        if display:
+            try:
+                from . import x11
+
+                with x11.Display(display) as d:
+                    check(d.has_xtest(), "XTEST (input injection)")
+                    check(d.has_xfixes() or None, "XFIXES (cursor images)")
+                    mons = d.monitors()
+                    check(bool(mons), "monitors", ", ".join(
+                        f"{m.name} {m.width}x{m.height}+{m.x}+{m.y}{' primary' if m.primary else ''}" for m in mons))
+                    if cfg.virtual_output:
+                        check(any(m.name == cfg.virtual_output for m in mons) or None,
+                              "virtual output", f"{cfg.virtual_output} "
+                              f"{'is active' if any(m.name == cfg.virtual_output for m in mons) else 'is not connected'}")
+            except Exception as exc:
+                check(False, "X connection", str(exc))
 
     try:
         from . import capture
 
-        for element in capture.required_elements():
+        elements = capture.required_elements(wayland=(resolved.effective == DISPLAY_SERVER_WAYLAND))
+        for element in elements:
             check(capture.element_exists(element), f"GStreamer element {element}")
         enc = capture.detect_encoder(cfg.encoder)
         check(enc.h264 is not None, "H.264 encoder",
@@ -261,6 +320,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     if not cfg.clipboard:
         check(None, "shared clipboard", "switched off in the configuration")
+    elif resolved.effective == DISPLAY_SERVER_WAYLAND:
+        import shutil
+        has_wl = bool(shutil.which("wl-copy") and shutil.which("wl-paste"))
+        check(has_wl or None, "shared clipboard",
+              "Wayland clipboard ready (wl-clipboard)" if has_wl
+              else "install wl-clipboard (`sudo apt install wl-clipboard`) to share clipboard on Wayland; video and input still work")
     else:
         try:
             from . import clipboard
@@ -322,6 +387,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--port", type=int, help=f"TCP port (default {DEFAULT_PORT})")
     run.add_argument("--bind", action="append", help="address to listen on (repeatable; default: all)")
     run.add_argument("--display", help="X display (default $DISPLAY)")
+    run.add_argument("--display-server", choices=VALID_DISPLAY_SERVERS,
+                     help="display server backend: auto (default), wayland, or x11")
     run.add_argument("--name", help="name shown in the app (default: hostname)")
     run.add_argument("--encoder", choices=("auto", "x264"), help="force software encoding with x264")
     run.add_argument("--virtual-output", help="RandR output reserved as the phone's own display")
@@ -350,7 +417,14 @@ def build_parser() -> argparse.ArgumentParser:
     unpair.add_argument("device", help="device id, id prefix or name")
     unpair.set_defaults(func=cmd_unpair)
 
+    ds = sub.add_parser("display-server", help="show or change the display server mode (auto, wayland, or x11)")
+    ds.add_argument("mode", nargs="?", choices=VALID_DISPLAY_SERVERS,
+                    help="new mode to save (omit to show current setting)")
+    ds.set_defaults(func=cmd_display_server)
+
     doctor = sub.add_parser("doctor", help="check that this machine can run the companion")
+    doctor.add_argument("--display-server", choices=VALID_DISPLAY_SERVERS,
+                        help="check prerequisites for this display server mode (default: configured)")
     doctor.set_defaults(func=cmd_doctor)
     return ap
 

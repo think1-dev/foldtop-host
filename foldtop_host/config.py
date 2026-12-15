@@ -13,6 +13,12 @@ from urllib.parse import quote
 
 from . import DEFAULT_PORT
 from .auth import state_dir
+from .display_server import (
+    DISPLAY_SERVER_AUTO,
+    ResolvedDisplayServer,
+    normalize_display_server,
+    resolve_display_server,
+)
 
 
 @dataclass
@@ -21,6 +27,7 @@ class Config:
     port: int = DEFAULT_PORT
     bind: Optional[list[str]] = None        # None = every interface (IPv4 and IPv6)
     display: Optional[str] = None           # None = $DISPLAY
+    display_server: str = DISPLAY_SERVER_AUTO  # "auto" | "wayland" | "x11"
     name: Optional[str] = None              # host name shown in the app; None = hostname
     advertise: bool = True                  # publish _foldtop._tcp via Avahi
     encoder: Optional[str] = None           # "x264" forces software encoding
@@ -44,7 +51,9 @@ class Config:
             except ValueError as exc:
                 raise SystemExit(f"{path}: invalid JSON ({exc})") from None
             mapping = {
-                "port": "port", "bind": "bind", "display": "display", "name": "name",
+                "port": "port", "bind": "bind", "display": "display",
+                "displayServer": "display_server", "display_server": "display_server",
+                "name": "name",
                 "advertise": "advertise", "encoder": "encoder", "virtualOutput": "virtual_output",
                 "virtual_output": "virtual_output", "maxFps": "max_fps",
                 "audio": "audio", "soundSource": "sound_source", "micName": "mic_name",
@@ -60,7 +69,38 @@ class Config:
         if isinstance(cfg.bind, str):
             cfg.bind = [cfg.bind]
         cfg.port = int(cfg.port)
+        try:
+            cfg.display_server = normalize_display_server(cfg.display_server)
+        except ValueError as exc:
+            raise SystemExit(f"{path}: {exc}") from None
         return cfg
+
+    @classmethod
+    def save_setting(cls, directory: Optional[Path], key: str, value: object) -> Path:
+        """Persist one key into config.json atomically without disturbing other keys."""
+        base = directory or state_dir()
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+        path = base / "config.json"
+        data: dict[str, object] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text())
+                if isinstance(loaded, dict):
+                    data = loaded
+            except ValueError:
+                pass
+        data[key] = value
+        tmp = base / ".config.json.tmp"
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+        return path
+
+    def resolve_display_server(self) -> ResolvedDisplayServer:
+        return resolve_display_server(self.display_server)
 
     @property
     def control_socket(self) -> Path:

@@ -26,10 +26,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import PROTOCOL_VERSION, __version__, audio, auth, capture, clipboard, discovery, nal, x11
+from . import PROTOCOL_VERSION, __version__, audio, auth, capture, clipboard, discovery, nal, wayland, x11
 from . import protocol as P
 from .config import Config, local_addresses, pairing_link
 from .cursor import CursorTracker
+from .display_server import (
+    DISPLAY_SERVER_WAYLAND,
+    ResolvedDisplayServer,
+    normalize_display_server,
+)
 from .inject import Injector
 from .protocol import Msg
 
@@ -128,12 +133,20 @@ class FoldtopServer:
         self._advertiser: Optional[discovery.Advertiser] = None
         self._housekeeping: Optional[asyncio.Task] = None
         self._inject_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="foldtop-inject")
-        self._injector: Optional[Injector] = None
+        self._injector: Optional[Any] = None
         self._xinfo: Optional[x11.Display] = None
         self._xinfo_lock = threading.Lock()
+        self._wayland_portal: Optional[wayland.WaylandPortalSession] = None
+        self._wayland_portal_factory = lambda: wayland.WaylandPortalSession(config.state_dir)
         self._pair_gate = asyncio.Semaphore(2)
         self._closed = False
         self.port = config.port
+
+    def resolved_display_server(self) -> ResolvedDisplayServer:
+        return self.config.resolve_display_server()
+
+    def is_wayland(self) -> bool:
+        return self.resolved_display_server().effective == DISPLAY_SERVER_WAYLAND
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -210,6 +223,32 @@ class FoldtopServer:
         if self._xinfo is not None:
             self._xinfo.close()
             self._xinfo = None
+        if self._wayland_portal is not None:
+            self._wayland_portal.close()
+            self._wayland_portal = None
+
+    async def switch_display_server(self, mode: str) -> ResolvedDisplayServer:
+        """Persist a new display-server setting and reset backend resources (no re-pairing)."""
+        normalized = normalize_display_server(mode)
+        self.config.display_server = normalized
+        Config.save_setting(self.config.state_dir, "displayServer", normalized)
+        loop = asyncio.get_running_loop()
+        if self.clipboard is not None:
+            shared, self.clipboard = self.clipboard, None
+            await loop.run_in_executor(None, self._safe, shared.stop)
+        if self._injector is not None:
+            injector, self._injector = self._injector, None
+            await loop.run_in_executor(self._inject_pool, self._safe, injector.close)
+        if self._xinfo is not None:
+            self._xinfo.close()
+            self._xinfo = None
+        if self._wayland_portal is not None:
+            self._wayland_portal.close()
+            self._wayland_portal = None
+        resolved = self.resolved_display_server()
+        log.info("display server updated to %s (live: %s, mismatch: %s)",
+                 resolved.configured, resolved.live, resolved.mismatch)
+        return resolved
 
     async def _housekeep(self) -> None:
         loop = asyncio.get_running_loop()
@@ -232,9 +271,20 @@ class FoldtopServer:
         except Exception:
             log.exception("background task failed")
 
-    # ------------------------------------------------------------------ X11 helpers
+    # ------------------------------------------------------------------ display backend helpers
 
-    def monitors(self) -> list[x11.Monitor]:
+    def wayland_portal(self) -> wayland.WaylandPortalSession:
+        with self._xinfo_lock:
+            if self._wayland_portal is None:
+                self._wayland_portal = self._wayland_portal_factory()
+            return self._wayland_portal
+
+    def monitors(self) -> list[Any]:
+        if self.is_wayland():
+            portal = self.wayland_portal()
+            if portal.active:
+                return portal.streams
+            return portal.ensure_started()
         with self._xinfo_lock:  # called from executor threads
             if self._xinfo is None:
                 self._xinfo = x11.Display(self.config.effective_display)
@@ -242,6 +292,23 @@ class FoldtopServer:
         return display.monitors()
 
     def monitors_json(self) -> list[dict[str, Any]]:
+        if self.resolved_display_server().mismatch:
+            return []
+        if self.is_wayland():
+            # Avoid blocking AUTH_OK on an interactive first-time portal prompt if not yet started;
+            # once started, return the real monitor list. Otherwise return a placeholder primary monitor
+            # so the client proceeds to START where the portal session is opened cleanly.
+            portal = self.wayland_portal()
+            if portal.active:
+                mons = portal.streams
+            else:
+                return [{"name": "primary", "x": 0, "y": 0, "width": 1920, "height": 1080,
+                         "primary": True, "virtual": False}]
+            return [
+                {"name": m.name, "x": m.x, "y": m.y, "width": m.width, "height": m.height,
+                 "primary": m.primary, "virtual": False}
+                for m in mons
+            ]
         try:
             mons = self.monitors()
         except x11.X11Error as exc:
@@ -253,9 +320,15 @@ class FoldtopServer:
             for m in mons
         ]
 
-    def resolve_monitor(self, wanted: str, max_width: int, max_height: int) -> x11.Monitor:
+    def resolve_monitor(self, wanted: str, max_width: int, max_height: int) -> Any:
         """Blocking. Picks the monitor for a START; reshapes the virtual output first
         when one is configured and requested."""
+        if self.is_wayland():
+            mons = self.monitors()
+            for m in mons:
+                if m.name == wanted:
+                    return m
+            return next((m for m in mons if m.primary), mons[0])
         virtual = self.config.virtual_output
         if wanted == "virtual" and virtual:
             self._reshape_virtual(virtual, max_width, max_height)
@@ -283,17 +356,20 @@ class FoldtopServer:
         except (OSError, subprocess.SubprocessError) as exc:
             log.warning("could not reshape %s: %s", output, exc)
 
-    def injector(self) -> Injector:
+    def injector(self) -> Any:
         """Only call on the injection thread."""
         if self._injector is None:
-            self._injector = Injector(self.config.effective_display)
+            if self.is_wayland():
+                self._injector = wayland.WaylandInjector(self.wayland_portal())
+            else:
+                self._injector = Injector(self.config.effective_display)
         return self._injector
 
     def submit_input(self, fn_name: str, *args) -> None:
         def run() -> None:
             try:
                 getattr(self.injector(), fn_name)(*args)
-            except x11.X11Error as exc:
+            except (x11.X11Error, wayland.WaylandError) as exc:
                 log.error("input injection unavailable: %s", exc)
             except Exception:
                 log.exception("input injection failed")
@@ -311,15 +387,18 @@ class FoldtopServer:
 
     def clipboard_ready(self) -> bool:
         """Blocking. True if the clipboard can be shared; starts sharing on first use."""
-        if not self.config.clipboard:
+        if not self.config.clipboard or self.resolved_display_server().mismatch:
             return False
         with self._clipboard_lock:
             if self.clipboard is not None and self.clipboard.running:
                 return True
-            shared = clipboard.Clipboard(self.config.effective_display, self._clipboard_copied)
+            if self.is_wayland():
+                shared: Any = wayland.WaylandClipboard(self._clipboard_copied)
+            else:
+                shared = clipboard.Clipboard(self.config.effective_display, self._clipboard_copied)
             try:
                 shared.start()
-            except (clipboard.ClipboardError, x11.X11Error) as exc:
+            except (clipboard.ClipboardError, x11.X11Error, wayland.WaylandError) as exc:
                 if not self._clipboard_problem_logged:
                     self._clipboard_problem_logged = True
                     log.warning("the clipboard cannot be shared: %s", exc)
@@ -436,6 +515,7 @@ class FoldtopServer:
                 "fingerprint": self.identity.cert_fp_hex,
                 "encoder": self.encoder.name,
                 "codecs": self.encoder.codecs,
+                "displayServer": self.resolved_display_server().to_json(),
                 "pairingOpen": self.pairing_is_open(),
                 "devices": len(self.devices.all()),
                 "advertised": bool(self._advertiser and self._advertiser.name) if self.config.advertise else False,
@@ -453,6 +533,10 @@ class FoldtopServer:
                     if session.device_id == dev.device_id:
                         await session.shutdown("shutdown")
             return {"ok": True, "removed": [_device_public(d) for d in removed]}
+        if cmd == "set-display-server":
+            mode = str(request.get("mode", ""))
+            resolved = await self.switch_display_server(mode)
+            return {"ok": True, "displayServer": resolved.to_json()}
         return {"ok": False, "error": f"unknown command {cmd!r}"}
 
 
@@ -574,22 +658,40 @@ class ClientSession:
             log.warning("protocol error from %s: %s", self.label, exc)
             await self.shutdown("protocol")
 
+    async def _read_handshake_frame(self) -> tuple[int, bytes]:
+        """The next login frame, skipping the few harmless ones a phone may send early.
+
+        Releases of the iOS app up to 2026-11-22 could ask for a keyframe (or answer
+        a ping) before logging in; those requests carry nothing and are dropped
+        rather than failing the login. A stream starts with a keyframe anyway.
+        """
+        for _ in range(64):
+            msg_type, payload = await P.read_frame(self.reader)
+            if msg_type in (Msg.KEYFRAME, Msg.PING, Msg.PONG):
+                log.debug("%s: ignored message type %#x before login", self.peer, msg_type)
+                continue
+            return msg_type, payload
+        raise _AuthFailure("protocol")
+
     async def _handshake(self) -> None:
         server = self.server
         identity = server.identity
 
-        msg_type, payload = await P.read_frame(self.reader)
+        msg_type, payload = await self._read_handshake_frame()
         if msg_type != Msg.HELLO:
+            log.warning("%s: expected HELLO, got message type %#x (%d bytes)", self.peer, msg_type, len(payload))
             raise _AuthFailure("protocol")
         hello = P.parse_json(payload)
         if hello.get("v") != PROTOCOL_VERSION:
             raise _AuthFailure("version")
         device_id = hello.get("deviceId")
         if not isinstance(device_id, str) or not 1 <= len(device_id) <= 128:
+            log.warning("%s: HELLO has an unusable deviceId (%r)", self.peer, type(device_id).__name__)
             raise _AuthFailure("protocol")
         try:
             client_nonce = auth.b64d(hello.get("clientNonce"), length=auth.NONCE_LENGTH)
         except ValueError:
+            log.warning("%s: HELLO has an unusable clientNonce", self.peer)
             raise _AuthFailure("protocol") from None
         name = hello.get("deviceName")
         self.device_id = device_id
@@ -606,8 +708,9 @@ class ClientSession:
             "pairing": server.pairing_is_open(),
         })
 
-        msg_type, payload = await P.read_frame(self.reader)
+        msg_type, payload = await self._read_handshake_frame()
         if msg_type != Msg.AUTH:
+            log.warning("%s: expected AUTH, got message type %#x (%d bytes)", self.peer, msg_type, len(payload))
             raise _AuthFailure("protocol")
         request = P.parse_json(payload)
         mode = request.get("mode")
@@ -619,6 +722,7 @@ class ClientSession:
             try:
                 mac = auth.b64d(request.get("mac"), length=32)
             except ValueError:
+                log.warning("%s: AUTH has an unusable mac", self.peer)
                 raise _AuthFailure("protocol") from None
             expected = auth.device_mac(known.key, client_nonce, server_nonce, identity.cert_fp, device_id)
             if not auth.constant_time_equal(mac, expected):
@@ -647,10 +751,12 @@ class ClientSession:
             ok["serverProof"] = auth.b64e(auth.server_proof(k, identity.cert_fp, device_id))
             log.info("paired new device %s", self.label)
         else:
+            log.warning("%s: AUTH has an unknown mode %r", self.peer, mode)
             raise _AuthFailure("protocol")
 
         ok["encoder"] = server.encoder.name
         ok["codecs"] = server.encoder.codecs
+        ok["displayServer"] = server.resolved_display_server().to_json()
         ok["monitors"] = await self.loop.run_in_executor(None, server.monitors_json)
         # Every address a phone could use (LAN first, then VPN such as Tailscale), so a
         # device paired over Wi-Fi can find this machine again from somewhere else.
@@ -704,6 +810,16 @@ class ClientSession:
         elif msg_type == Msg.CLIPBOARD_CONTROL:
             wanted = P.parse_json(payload).get("receive") is True
             self.clipboard_receive = wanted and await self.loop.run_in_executor(None, self.server.clipboard_ready)
+        elif msg_type == Msg.SET_DISPLAY_SERVER:
+            obj = P.parse_json(payload)
+            mode = obj.get("mode")
+            if isinstance(mode, str):
+                try:
+                    await self.server.switch_display_server(mode)
+                except ValueError as exc:
+                    raise P.ProtocolError(str(exc)) from None
+                # Ask the client to reconnect cleanly so AUTH_OK reflects the new backend & monitors.
+                await self.shutdown("display-server-changed")
         elif msg_type == Msg.BYE:
             self.closed = True
         # anything else: ignored for forward compatibility
@@ -745,15 +861,33 @@ class ClientSession:
                 return
             await self._stop_stream()
             server = self.server
+            resolved = server.resolved_display_server()
+            if resolved.mismatch:
+                log.warning("refusing stream start due to display-server mismatch: %s", resolved.mismatch_message)
+                asyncio.ensure_future(self.shutdown("display-server-mismatch", extra={
+                    "configured": resolved.configured,
+                    "live": resolved.live,
+                    "detail": resolved.mismatch_message,
+                }))
+                return
             try:
                 monitor = await self.loop.run_in_executor(
                     None, server.resolve_monitor, params.monitor, params.max_width, params.max_height)
+            except wayland.WaylandScreenLocked as exc:
+                log.info("cannot start stream: workstation screen is locked")
+                asyncio.ensure_future(self.shutdown("screen-locked", extra={"detail": str(exc)}))
+                return
+            except wayland.WaylandConsentDenied as exc:
+                log.warning("cannot start stream: %s", exc)
+                asyncio.ensure_future(self.shutdown("consent-denied", extra={"detail": str(exc)}))
+                return
             except Exception as exc:
                 log.error("cannot start stream: %s", exc)
                 await self._capture_failed()
                 return
             width, height = P.fit_size(monitor.width, monitor.height, params.max_width, params.max_height)
             codec, _element = server.encoder.element_for(params.codec) if server.encoder.h264 else (params.codec, "")
+            effective_cursor = "video" if server.is_wayland() else params.cursor
             self.epoch = (self.epoch + 1) % 256
             epoch = self.epoch
             self.params, self.monitor, self.stream_size = params, monitor, (width, height)
@@ -763,20 +897,34 @@ class ClientSession:
 
             self.send_json(Msg.STREAM_CONFIG, {
                 "epoch": epoch, "codec": codec, "width": width, "height": height, "fps": params.fps,
-                "cursor": params.cursor,
+                "cursor": effective_cursor,
                 "monitor": {"name": monitor.name, "x": monitor.x, "y": monitor.y,
                             "width": monitor.width, "height": monitor.height},
             })
-            server.submit_input("set_region", monitor.x, monitor.y, monitor.width, monitor.height)
+            if server.is_wayland() and hasattr(monitor, "node_id"):
+                server.submit_input("set_stream", monitor.node_id, monitor.width, monitor.height)
+            else:
+                server.submit_input("set_region", monitor.x, monitor.y, monitor.width, monitor.height)
 
             source = server.config.test_source
+            pw_fd: Optional[int] = None
+            pw_node: Optional[int] = None
+            if not source and server.is_wayland() and hasattr(monitor, "node_id"):
+                try:
+                    pw_fd = await self.loop.run_in_executor(None, server.wayland_portal().dup_pipewire_fd)
+                    pw_node = int(monitor.node_id)
+                except Exception as exc:
+                    log.error("cannot open PipeWire stream: %s", exc)
+                    await self._capture_failed()
+                    return
             try:
                 session = capture.CaptureSession(
                     region=(monitor.x, monitor.y, monitor.width, monitor.height),
                     width=width, height=height, fps=params.fps, bitrate_kbps=params.bitrate_kbps,
-                    codec=params.codec, show_pointer=(params.cursor != "local"),
+                    codec=params.codec, show_pointer=(effective_cursor != "local"),
                     display=server.config.effective_display, encoder=server.encoder,
                     source=source.format(width=monitor.width, height=monitor.height, fps=params.fps) if source else None,
+                    pipewire_fd=pw_fd, pipewire_node=pw_node,
                     on_frame=lambda data, keyframe, pts, e=epoch: self.loop.call_soon_threadsafe(
                         self._on_frame, e, data, keyframe, pts),
                     on_error=lambda message, e=epoch: self.loop.call_soon_threadsafe(
@@ -784,6 +932,9 @@ class ClientSession:
                 )
                 await self.loop.run_in_executor(None, session.start)
             except Exception as exc:
+                if pw_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(pw_fd)
                 log.error("capture failed to start: %s", exc)
                 await self._capture_failed()
                 return
@@ -791,9 +942,9 @@ class ClientSession:
             self._stat_frames, self._stat_bytes, self._stat_since = 0, 0, time.monotonic()
             log.info("%s streaming %s %dx%d → %dx%d @%d fps, %d kbps, %s/%s, cursor %s (epoch %d)",
                      self.label, monitor.name, monitor.width, monitor.height, width, height, params.fps,
-                     params.bitrate_kbps, session.encoder_name, session.codec, params.cursor, epoch)
+                     params.bitrate_kbps, session.encoder_name, session.codec, effective_cursor, epoch)
 
-            if params.cursor == "local":
+            if effective_cursor == "local":
                 tracker = CursorTracker(
                     server.config.effective_display,
                     on_shape=lambda image, e=epoch: self.loop.call_soon_threadsafe(self._on_cursor_shape, e, image),
@@ -866,6 +1017,14 @@ class ClientSession:
         await self._start_stream(params, restart=True)
 
     async def _capture_failed(self) -> None:
+        if self.server.is_wayland():
+            locked = await self.loop.run_in_executor(None, wayland.is_screen_locked)
+            if locked:
+                asyncio.ensure_future(self.shutdown(
+                    "screen-locked",
+                    extra={"detail": "Workstation screen is locked — unlock it to resume."},
+                ))
+                return
         asyncio.ensure_future(self.shutdown("capture-failed"))
 
     def _on_cursor_shape(self, epoch: int, image: x11.CursorImage) -> None:
@@ -1013,14 +1172,17 @@ class ClientSession:
 
     # ------------------------------------------------------------------ teardown
 
-    async def shutdown(self, reason: Optional[str]) -> None:
+    async def shutdown(self, reason: Optional[str], *, extra: Optional[dict[str, Any]] = None) -> None:
         """Idempotent. `reason` (if any) is sent to the peer as BYE."""
         if getattr(self, "_shut", False):
             return
         self._shut = True
         was_authenticated = self.authenticated
         if reason is not None and was_authenticated and not self.closed:
-            self.send_json(Msg.BYE, {"reason": reason})
+            payload: dict[str, Any] = {"reason": reason}
+            if extra:
+                payload.update({k: v for k, v in extra.items() if v is not None})
+            self.send_json(Msg.BYE, payload)
         self.closed = True
         if self._ticker is not None:
             self._ticker.cancel()

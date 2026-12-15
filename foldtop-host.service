@@ -3,8 +3,9 @@
 #   ./install.sh --apply      writes this file to ~/.config/systemd/user/ with the real path
 #   systemctl --user enable --now foldtop-host
 #
-# It is part of the graphical session because it needs the X display; DISPLAY and
-# XAUTHORITY are imported into the user manager by the desktop session at login.
+# It is part of the graphical session so it inherits the active session's environment
+# (WAYLAND_DISPLAY and XDG_SESSION_TYPE on Wayland, or DISPLAY and XAUTHORITY on X11)
+# from the desktop session at login.
 [Unit]
 Description=Foldtop workstation companion (screen streaming and input for the Foldtop iOS app)
 PartOf=graphical-session.target

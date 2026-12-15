@@ -299,6 +299,17 @@ class HandshakeTests(unittest.IsolatedAsyncioTestCase):
         await self._expect_fail([P.pack_frame(Msg.HELLO, b"not json")], "protocol")
         await self._expect_fail([P.pack_frame(Msg.START, b"{}")], "protocol")          # anything before HELLO
 
+    async def test_early_keyframe_and_ping_do_not_break_the_login(self):
+        # Older app releases could ask for a keyframe while still logging in.
+        # The login goes on to its real verdict (this device is not paired).
+        await self._expect_fail([
+            P.pack_frame(Msg.KEYFRAME, b""),
+            self._hello(),
+            P.pack_frame(Msg.KEYFRAME, b""),
+            P.pack_frame(Msg.PING, bytes(8)),
+            P.pack_json(Msg.AUTH, {"mode": "device", "mac": auth.b64e(bytes(32))}),
+        ], "not-paired")
+
     async def test_unknown_auth_mode_and_bad_fields(self):
         await self._expect_fail([self._hello(), P.pack_json(Msg.AUTH, {"mode": "magic"})], "protocol")
         self.h.open_pairing()

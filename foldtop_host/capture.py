@@ -82,8 +82,9 @@ def detect_encoder(prefer: Optional[str] = None) -> EncoderInfo:
     return EncoderInfo("none", None)
 
 
-def required_elements() -> list[str]:
-    return ["ximagesrc", "videoconvertscale", "queue", "appsink"]
+def required_elements(wayland: bool = False) -> list[str]:
+    src = "pipewiresrc" if wayland else "ximagesrc"
+    return [src, "videoconvertscale", "queue", "appsink"]
 
 
 def _threads_for(pixels: int, cap: int) -> int:
@@ -101,11 +102,17 @@ def build_description(
     show_pointer: bool,
     display: Optional[str] = None,
     source: Optional[str] = None,
+    pipewire_fd: Optional[int] = None,
+    pipewire_node: Optional[int] = None,
 ) -> str:
     """The gst-launch description for one capture session. Encoder properties are
     applied afterwards (they differ per element and plugin version)."""
     x, y, w, h = region
-    if source is None:
+    if source is not None:
+        src = source
+    elif pipewire_fd is not None and pipewire_node is not None:
+        src = f"pipewiresrc name=src fd={int(pipewire_fd)} path={int(pipewire_node)} do-timestamp=true"
+    else:
         src = (
             f"ximagesrc name=src use-damage=false show-pointer={'true' if show_pointer else 'false'} "
             f"startx={x} starty={y} endx={x + w - 1} endy={y + h - 1}"
@@ -113,8 +120,6 @@ def build_description(
         if display:
             src += f" display-name={display}"
         src += f" ! video/x-raw,framerate={fps}/1"
-    else:
-        src = source
     scale_threads = _threads_for(max(w * h, width * height), 16)
     raw_caps = f"video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1"
     out_caps = ("video/x-h265,stream-format=byte-stream,alignment=au" if codec == nal.HEVC
@@ -196,6 +201,8 @@ class CaptureSession:
         display: Optional[str] = None,
         encoder: Optional[EncoderInfo] = None,
         source: Optional[str] = None,
+        pipewire_fd: Optional[int] = None,
+        pipewire_node: Optional[int] = None,
     ) -> None:
         self.region = region
         self.width = width
@@ -210,6 +217,8 @@ class CaptureSession:
         self._show_pointer = show_pointer
         self._display = display
         self._source = source
+        self._pipewire_fd = pipewire_fd
+        self._pipewire_node = pipewire_node
         self._psets = nal.ParameterSetCache(self.codec)
         self._pipeline = None
         self._sink = None
@@ -229,9 +238,18 @@ class CaptureSession:
             region=self.region, width=self.width, height=self.height, fps=self.fps,
             encoder_element=self._element, codec=self.codec, show_pointer=self._show_pointer,
             display=self._display, source=self._source,
+            pipewire_fd=self._pipewire_fd, pipewire_node=self._pipewire_node,
         )
         log.debug("pipeline: %s", desc)
         pipeline = Gst.parse_launch(desc)
+        src_el = pipeline.get_by_name("src")
+        if src_el is not None and self._pipewire_fd is not None:
+            for prop, value in (("keepalive-time", "1000"), ("resend-last", "true")):
+                if src_el.find_property(prop) is not None:
+                    try:
+                        Gst.util_set_object_arg(src_el, prop, value)
+                    except Exception:
+                        pass
         enc = pipeline.get_by_name("enc")
         for prop, value in _encoder_settings(self._element, width=self.width, height=self.height,
                                              fps=self.fps, bitrate_kbps=self.bitrate_kbps):

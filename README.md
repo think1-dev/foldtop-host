@@ -14,13 +14,20 @@ This repository is the half that runs on the workstation. The other half is the
 
 ## What you need
 
-- A Linux workstation running an **X11 session**. Wayland is not supported.
-  `echo $XDG_SESSION_TYPE` should print `x11`.
+- A Linux workstation running either a **Wayland** or **X11** desktop session.
+  Setup defaults to **Auto-detect** (or you can pick Wayland or X11 manually)
+  and never edits GDM or system display-server configuration.
 - Python 3.10 or newer and GStreamer 1.22 or newer from your distribution.
-- An iPhone on iOS 27.1 or later with the Foldtop app.
+- **Wayland mode prerequisites:** PipeWire with `gstreamer1.0-pipewire` and
+  `xdg-desktop-portal` (with your desktop's portal backend, e.g.
+  `xdg-desktop-portal-gnome` or `xdg-desktop-portal-kde`). Optional:
+  `wl-clipboard` for clipboard sharing.
+- **X11 mode prerequisites:** Standard Xorg session (XTest + XFixes).
+- An iPhone on iOS 27 or later with the Foldtop app.
 
-It is developed and tested on Ubuntu 24.04 LTS (GNOME on Xorg, PipeWire). Other
-distributions with the same pieces should work but have not been tried.
+It is developed and tested on Ubuntu 24.04 LTS (GNOME on Xorg, PipeWire) and
+Ubuntu 25.10 / 26.04 LTS (GNOME on Wayland, PipeWire). Other distributions with
+the same pieces should work.
 
 ## Install
 
@@ -28,18 +35,28 @@ distributions with the same pieces should work but have not been tried.
 sudo apt install git python3-gi gir1.2-gstreamer-1.0 python3-cryptography \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
 
+# On Wayland, also install PipeWire GStreamer support (and optional clipboard):
+sudo apt install gstreamer1.0-pipewire xdg-desktop-portal wl-clipboard
+
 git clone https://github.com/think1-dev/foldtop-host.git
 cd foldtop-host
 ./install.sh            # shows what it would do and changes nothing
-./install.sh --apply    # adds the foldtop-host command and a systemd user unit
+./install.sh --apply    # chooses display server (auto/wayland/x11) and installs the user unit
 systemctl --user enable --now foldtop-host
 ```
 
-Nothing here runs as root. `install.sh --apply` writes two files: the command
-`~/.local/bin/foldtop-host` and the unit `~/.config/systemd/user/foldtop-host.service`.
+Nothing here runs as root, and nothing touches `/etc/gdm3/custom.conf` or any
+system login settings. `install.sh --apply` writes `~/.local/bin/foldtop-host`,
+`~/.config/systemd/user/foldtop-host.service`, and saves your `displayServer`
+setting (`auto`, `wayland`, or `x11`) in `~/.config/foldtop/config.json`.
 The unit starts the companion with your graphical session. If `foldtop-host` is
 "not found" straight after installing, log out and in again so `~/.local/bin` is
 on your `PATH`.
+
+On Wayland, the first connection pops a one-time approval prompt on the
+workstation so you can grant screen sharing and remote input. Foldtop saves the
+portal restore token so future reconnects (including after a reboot) work with
+no prompt. If the workstation screen is locked, unlock it to resume.
 
 `foldtop-host doctor` checks the machine and says what is missing.
 
@@ -76,13 +93,14 @@ connected once. Do not forward port 47800 from the internet to the workstation.
 | `foldtop-host status` | Say what the companion is doing |
 | `foldtop-host devices` | List paired devices |
 | `foldtop-host unpair <name or id>` | Stop accepting a device |
+| `foldtop-host display-server [auto\|wayland\|x11]` | Show or change the display server mode (no re-pairing needed) |
 | `foldtop-host doctor` | Check this machine |
 | `foldtop-host run` | Run in the foreground (the systemd unit does this for you) |
 
-Settings live in `~/.config/foldtop/config.json` (optional). Keys: `port`, `bind`,
-`name`, `advertise`, `encoder`, `maxFps`, `audio`, `micDefault`, `clipboard`,
-`pasteKeys`. The same folder holds the workstation's TLS key and the list of paired
-devices.
+Settings live in `~/.config/foldtop/config.json` (optional). Keys: `displayServer`,
+`port`, `bind`, `name`, `advertise`, `encoder`, `maxFps`, `audio`, `micDefault`,
+`clipboard`, `pasteKeys`. The same folder holds the workstation's TLS key,
+Wayland restore token, and the list of paired devices.
 
 ## Sound, microphone and clipboard
 

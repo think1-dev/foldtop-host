@@ -39,17 +39,19 @@
 
   <h2 id="needs">What you need</h2>
   <ul>
-    <li>An iPhone on iOS 27.1 or later with the Foldtop app. Any iPhone works; the
+    <li>An iPhone on iOS 27 or later with the Foldtop app. Any iPhone works; the
     laptop layout uses the fold on an iPhone Duo.</li>
-    <li>A Linux workstation running an <strong>X11 session</strong>. Wayland is not
-    supported. In a terminal, <code>echo $XDG_SESSION_TYPE</code> should print
-    <code>x11</code>.</li>
+    <li>A Linux workstation running either a <strong>Wayland</strong> or
+    <strong>X11</strong> desktop session. Setup auto-detects which one you are
+    running (or lets you choose Wayland or X11 manually) and never modifies GDM
+    or system display settings.</li>
     <li>The iPhone and the workstation on the same network, or joined by a VPN such
     as Tailscale.</li>
   </ul>
-  <p>The companion is developed and tested on Ubuntu 24.04 LTS. Other
-  distributions with Python 3.10+, GStreamer 1.22+ and PipeWire or PulseAudio
-  should work but have not been tried.</p>
+  <p>The companion is developed and tested on Ubuntu 24.04 LTS (X11) and
+  Ubuntu 25.10 / 26.04 LTS (GNOME Wayland). Other distributions with Python 3.10+,
+  GStreamer 1.22+, PipeWire or PulseAudio, and (on Wayland)
+  <code>xdg-desktop-portal</code> should work.</p>
 
   <h2 id="setup">Set up a workstation</h2>
   <ol class="steps">
@@ -57,6 +59,9 @@
       <strong>Install what the companion needs.</strong>
       <pre><code>sudo apt install git python3-gi gir1.2-gstreamer-1.0 python3-cryptography \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly</code></pre>
+      <p><strong>On Wayland</strong>, also make sure PipeWire GStreamer support
+      (and optional clipboard sharing) are installed:</p>
+      <pre><code>sudo apt install gstreamer1.0-pipewire xdg-desktop-portal wl-clipboard</code></pre>
     </li>
     <li>
       <strong>Download and install the companion.</strong>
@@ -64,8 +69,11 @@
 cd foldtop-host
 ./install.sh --apply
 systemctl --user enable --now foldtop-host</code></pre>
-      <p>Nothing runs as root. The companion now starts whenever you log in to
-      your desktop. If the installer reports a problem, it says what is missing.</p>
+      <p>Nothing runs as root and no system display files are changed. During
+      setup you can choose <strong>Auto-detect</strong> (default),
+      <strong>Wayland</strong>, or <strong>X11</strong> — and change it anytime
+      later with <code>foldtop-host display-server</code> without re-pairing.
+      If the installer reports a problem, it says what is missing.</p>
     </li>
     <li>
       <strong>Show a pairing code.</strong>
@@ -82,8 +90,11 @@ systemctl --user enable --now foldtop-host</code></pre>
     </li>
     <li>
       <strong>Connect.</strong>
-      <p>Tap the workstation in the list. Its screen appears, with the keyboard
-      and trackpad below it.</p>
+      <p>Tap the workstation in the list. On Wayland, the very first connection
+      shows a one-time permission prompt on the workstation to approve screen
+      sharing and remote control; Foldtop saves the restore token so future
+      connections (including after a reboot) need no prompt. Its screen appears,
+      with the keyboard and trackpad below it.</p>
     </li>
   </ol>
 
@@ -127,9 +138,12 @@ systemctl --user enable --now foldtop-host</code></pre>
   <p>This is almost always the firewall. Allow TCP port 47800 as shown above, then
   try again.</p>
 
-  <h3>The picture is black or the companion will not start</h3>
-  <p>Run <code>foldtop-host doctor</code>. The most common cause is a Wayland
-  session; choose an Xorg session on the login screen.</p>
+  <h3>The picture is black, shows a display-server mismatch, or the companion will not start</h3>
+  <p>Run <code>foldtop-host doctor</code>. If the saved display-server mode
+  disagrees with your desktop session, the iPhone app will tell you which one
+  your workstation is running and offer to switch with one tap (or run
+  <code>foldtop-host display-server auto</code>). On Wayland, also make sure the
+  workstation screen is unlocked and the first-time sharing prompt was approved.</p>
 
   <h3>The microphone is on but nothing is heard</h3>
   <p>In the workstation's sound settings, choose <strong>Foldtop Microphone</strong>

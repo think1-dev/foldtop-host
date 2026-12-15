@@ -44,6 +44,7 @@ class Msg(IntEnum):
     MIC = 0x43
     CLIPBOARD_CONTROL = 0x50
     CLIPBOARD = 0x51
+    SET_DISPLAY_SERVER = 0x60
     BYE = 0x7F
 
 
