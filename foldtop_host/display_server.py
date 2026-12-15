@@ -47,7 +47,7 @@ def _run_loginctl(session_id: str) -> Optional[str]:
             ["loginctl", "show-session", session_id, "-p", "Type", "--value"],
             capture_output=True, text=True, timeout=3,
         )
-        if out.returncode == 0:
+        if out.returncode == 0 and isinstance(out.stdout, str):
             val = out.stdout.strip().lower()
             if val in (DISPLAY_SERVER_WAYLAND, DISPLAY_SERVER_X11):
                 return val

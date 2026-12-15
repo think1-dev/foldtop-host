@@ -26,12 +26,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import PROTOCOL_VERSION, __version__, audio, auth, capture, clipboard, discovery, nal, wayland, x11
+from . import PROTOCOL_VERSION, __version__, audio, auth, capture, clipboard, discovery, display_server, nal, wayland, x11
 from . import protocol as P
 from .config import Config, local_addresses, pairing_link
 from .cursor import CursorTracker
 from .display_server import (
+    DISPLAY_SERVER_AUTO,
     DISPLAY_SERVER_WAYLAND,
+    DISPLAY_SERVER_X11,
     ResolvedDisplayServer,
     normalize_display_server,
 )
@@ -138,12 +140,18 @@ class FoldtopServer:
         self._xinfo_lock = threading.Lock()
         self._wayland_portal: Optional[wayland.WaylandPortalSession] = None
         self._wayland_portal_factory = lambda: wayland.WaylandPortalSession(config.state_dir)
+        self._live_session: Optional[str] = display_server.detect_live_session()
         self._pair_gate = asyncio.Semaphore(2)
         self._closed = False
         self.port = config.port
 
     def resolved_display_server(self) -> ResolvedDisplayServer:
-        return self.config.resolve_display_server()
+        mode = normalize_display_server(self.config.display_server)
+        live = self._live_session
+        if mode == DISPLAY_SERVER_AUTO:
+            return ResolvedDisplayServer(configured=mode, live=live, effective=live, mismatch=False)
+        mismatch = live in (DISPLAY_SERVER_WAYLAND, DISPLAY_SERVER_X11) and live != mode
+        return ResolvedDisplayServer(configured=mode, live=live, effective=mode, mismatch=mismatch)
 
     def is_wayland(self) -> bool:
         return self.resolved_display_server().effective == DISPLAY_SERVER_WAYLAND
@@ -245,6 +253,7 @@ class FoldtopServer:
         if self._wayland_portal is not None:
             self._wayland_portal.close()
             self._wayland_portal = None
+        self._live_session = display_server.detect_live_session()
         resolved = self.resolved_display_server()
         log.info("display server updated to %s (live: %s, mismatch: %s)",
                  resolved.configured, resolved.live, resolved.mismatch)
